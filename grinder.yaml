@@ -1,0 +1,593 @@
+substitutions:
+  device_name: grinder
+  friendly_name: "Grinder Plug + MY_SCALE"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    priority: -10
+    then:
+      - script.execute: status_led_loop
+
+esp32:
+  board: esp32-c3-devkitm-1
+  variant: ESP32C3
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+    version: recommended
+    sdkconfig_options:
+      CONFIG_BT_BLE_42_FEATURES_SUPPORTED: y
+      CONFIG_BT_BLE_50_FEATURES_SUPPORTED: y
+      CONFIG_ESP_TASK_WDT_TIMEOUT_S: "10"
+
+logger:
+  level: INFO
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${device_name}-fallback"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+api:
+
+ota:
+  - platform: esphome
+
+web_server:
+  port: 80
+
+# Athom AU plug hardware
+output:
+  - platform: gpio
+    id: led_out
+    pin: GPIO6
+    inverted: true
+
+light:
+  - platform: binary
+    id: status_led
+    output: led_out
+    internal: true
+
+switch:
+  - platform: gpio
+    name: "Grinder Relay"
+    id: grinder_relay
+    pin: GPIO5
+    restore_mode: ALWAYS_OFF
+
+  - platform: template
+    name: "Tare on dose"
+    id: tare_on_dose_sw
+    restore_mode: RESTORE_DEFAULT_ON
+    optimistic: true
+    turn_on_action:
+      - lambda: 'id(tare_on_dose) = true;'
+    turn_off_action:
+      - lambda: 'id(tare_on_dose) = false;'
+
+binary_sensor:
+  - platform: template
+    name: "MY_SCALE connected"
+    id: myscale_connected
+
+  - platform: template
+    name: "Dosing active"
+    id: dosing_active_bs
+
+  - platform: gpio
+    id: plug_button
+    internal: true
+    pin:
+      number: GPIO3
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    on_multi_click:
+      - timing:
+          - ON for at most 500ms
+          - OFF for at least 200ms
+        then:
+          - button.press: dose_now
+      - timing:
+          - ON for at least 1s
+        then:
+          - button.press: stop_dose
+
+uart:
+  rx_pin: GPIO20
+  baud_rate: 4800
+
+# BLE scale
+esp32_ble_tracker:
+  scan_parameters:
+    interval: 1100ms
+    window: 1100ms
+    active: true
+
+ble_client:
+  - id: myscale
+    mac_address: !secret my_scale_mac
+    auto_connect: true
+
+globals:
+  - id: last_weight_g
+    type: float
+    initial_value: "0.0"
+  - id: last_weight_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: last_weight_valid
+    type: bool
+    initial_value: "false"
+
+  - id: rate_gps
+    type: float
+    initial_value: "0.0"
+  - id: rate_samples
+    type: int
+    initial_value: "0"
+  - id: rate_valid
+    type: bool
+    initial_value: "false"
+
+  - id: rate_min_samples
+    type: int
+    initial_value: "4"
+  - id: rate_min_dt_s
+    type: float
+    initial_value: "0.08"
+  - id: rate_max_dt_s
+    type: float
+    initial_value: "1.50"
+  - id: rate_min_dg
+    type: float
+    initial_value: "0.03"
+  - id: rate_max_abs_gps
+    type: float
+    initial_value: "6.0"
+  - id: rate_fallback_gps
+    type: float
+    initial_value: "0.8"
+
+  - id: grind_delay_ms
+    type: int
+    initial_value: "500"
+  - id: delay_lr
+    type: float
+    initial_value: "0.35"
+  - id: delay_min_ms
+    type: int
+    initial_value: "0"
+  - id: delay_max_ms
+    type: int
+    initial_value: "2000"
+  - id: settle_after_stop_ms
+    type: int
+    initial_value: "800"
+
+  - id: dosing_active
+    type: bool
+    initial_value: "false"
+  - id: abort_requested
+    type: bool
+    initial_value: "false"
+  - id: dose_start_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: tare_on_dose
+    type: bool
+    initial_value: "true"
+
+  - id: target_g
+    type: float
+    initial_value: "18.0"
+  - id: max_run_ms
+    type: int
+    initial_value: "20000"
+
+  - id: min_start_g
+    type: float
+    initial_value: "-5.0"
+  - id: max_start_g
+    type: float
+    initial_value: "80.0"
+
+script:
+  - id: status_led_loop
+    mode: restart
+    then:
+      - while:
+          condition:
+            lambda: "return true;"
+          then:
+            - if:
+                condition:
+                  binary_sensor.is_on: myscale_connected
+                then:
+                  - light.turn_on: status_led
+                  - delay: 500ms
+                else:
+                  - light.turn_on: status_led
+                  - delay: 250ms
+                  - light.turn_off: status_led
+                  - delay: 750ms
+
+  - id: connection_watchdog
+    mode: restart
+    then:
+      - delay: 6s
+      - lambda: |-
+          id(myscale_connected).publish_state(false);
+
+  - id: do_stop
+    mode: restart
+    then:
+      - lambda: |-
+          id(abort_requested) = true;
+          id(dosing_active) = false;
+          id(dosing_active_bs).publish_state(false);
+      - switch.turn_off: grinder_relay
+
+  - id: do_dose
+    mode: single
+    then:
+      - lambda: |-
+          if (id(dosing_active)) {
+            ESP_LOGW("dose", "Already dosing; ignoring.");
+            return;
+          }
+
+          id(abort_requested) = false;
+          id(rate_gps) = 0.0f;
+          id(rate_samples) = 0;
+          id(rate_valid) = false;
+          id(last_weight_valid) = false;
+          id(last_weight_ms) = 0;
+
+      - if:
+          condition:
+            switch.is_on: tare_on_dose_sw
+          then:
+            - logger.log:
+                level: INFO
+                format: "Tare on dose: sending tare command..."
+            - ble_client.ble_write:
+                id: myscale
+                service_uuid: "0000FFB0-0000-1000-8000-00805F9B34FB"
+                characteristic_uuid: "0000FFB1-0000-1000-8000-00805F9B34FB"
+                value: [0xAC, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xD2, 0xD2]
+            - delay: 200ms
+            - while:
+                condition:
+                  lambda: |-
+                    return isnan(id(myscale_grams).state);
+                then:
+                  - delay: 100ms
+
+      - if:
+          condition:
+            lambda: |-
+              if (!id(myscale_connected).state) return false;
+              const float g = id(myscale_grams).state;
+              if (isnan(g)) return false;
+              if (g < id(min_start_g) || g > id(max_start_g)) return false;
+              return true;
+          then:
+            - lambda: |-
+                id(dosing_active) = true;
+                id(dosing_active_bs).publish_state(true);
+                id(dose_start_ms) = millis();
+
+                ESP_LOGI(
+                  "dose",
+                  "Start target=%.1fg delay=%dms lr=%.2f rate_min_samples=%d fallback=%.2f",
+                  id(target_g),
+                  id(grind_delay_ms),
+                  id(delay_lr),
+                  id(rate_min_samples),
+                  id(rate_fallback_gps)
+                );
+
+            - switch.turn_on: grinder_relay
+
+            - while:
+                condition:
+                  lambda: |-
+                    if (id(abort_requested)) return false;
+                    if ((millis() - id(dose_start_ms)) > (uint32_t)id(max_run_ms)) return false;
+
+                    const float w = id(myscale_grams).state;
+                    if (isnan(w)) return true;
+
+                    float rate = id(rate_valid) ? id(rate_gps) : id(rate_fallback_gps);
+                    if (!std::isfinite(rate) || rate <= 0.05f) rate = id(rate_fallback_gps);
+
+                    const float delay_s = ((float)id(grind_delay_ms)) / 1000.0f;
+                    const float w_pred = w + rate * delay_s;
+
+                    return w_pred < id(target_g);
+                then:
+                  - delay: 30ms
+
+            - switch.turn_off: grinder_relay
+            - delay: !lambda "return id(settle_after_stop_ms);"
+
+            - lambda: |-
+                const float final_g = id(myscale_grams).state;
+                const bool timed_out = ((millis() - id(dose_start_ms)) > (uint32_t)id(max_run_ms));
+                const bool aborted = id(abort_requested);
+
+                float err = NAN;
+                if (std::isfinite(final_g)) err = final_g - id(target_g);
+
+                if (!aborted && !timed_out && std::isfinite(err) && id(rate_valid) && fabsf(err) < 5.0f) {
+                  float rate = id(rate_gps);
+                  if (!std::isfinite(rate) || rate <= 0.05f) rate = id(rate_fallback_gps);
+
+                  const float dt_ms = (err / rate) * 1000.0f;
+                  const float adj_ms = id(delay_lr) * dt_ms;
+
+                  int new_delay = id(grind_delay_ms) + (int)lroundf(adj_ms);
+                  if (new_delay < id(delay_min_ms)) new_delay = id(delay_min_ms);
+                  if (new_delay > id(delay_max_ms)) new_delay = id(delay_max_ms);
+
+                  ESP_LOGI(
+                    "dose",
+                    "Learn delay: old=%dms final=%.2f err=%.2f rate=%.2f -> adj=%.0fms new=%dms",
+                    id(grind_delay_ms),
+                    final_g,
+                    err,
+                    rate,
+                    adj_ms,
+                    new_delay
+                  );
+
+                  id(grind_delay_ms) = new_delay;
+                } else {
+                  ESP_LOGI(
+                    "dose",
+                    "Not learning delay (abort=%d timeout=%d rate_valid=%d final=%.2f err=%.2f)",
+                    aborted ? 1 : 0,
+                    timed_out ? 1 : 0,
+                    id(rate_valid) ? 1 : 0,
+                    final_g,
+                    err
+                  );
+                }
+
+                ESP_LOGI(
+                  "dose",
+                  "Done. Final=%.2fg abort=%d timeout=%d rate=%.2fg/s rate_valid=%d delay=%dms",
+                  final_g,
+                  aborted ? 1 : 0,
+                  timed_out ? 1 : 0,
+                  id(rate_gps),
+                  id(rate_valid) ? 1 : 0,
+                  id(grind_delay_ms)
+                );
+
+                id(dosing_active) = false;
+                id(dosing_active_bs).publish_state(false);
+
+          else:
+            - logger.log:
+                level: WARN
+                format: "Interlock failed (scale disconnected or bad start weight)."
+            - script.execute: do_stop
+
+sensor:
+  - platform: template
+    name: "Grinder dispense rate"
+    id: grinder_dispense_rate
+    unit_of_measurement: "g/s"
+    accuracy_decimals: 2
+    state_class: measurement
+    update_interval: 1s
+    lambda: |-
+      if (!id(dosing_active)) return 0.0f;
+      return id(rate_gps);
+
+  - platform: template
+    name: "Rate valid"
+    id: rate_valid_sensor
+    accuracy_decimals: 0
+    update_interval: 1s
+    lambda: |-
+      return id(rate_valid) ? 1.0f : 0.0f;
+
+  - platform: template
+    name: "Learned grind delay"
+    id: learned_grind_delay
+    unit_of_measurement: "ms"
+    accuracy_decimals: 0
+    state_class: measurement
+    update_interval: 1s
+    lambda: |-
+      return (float)id(grind_delay_ms);
+
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: myscale
+    name: "MY_SCALE grams"
+    id: myscale_grams
+    service_uuid: "0000FFB0-0000-1000-8000-00805F9B34FB"
+    characteristic_uuid: "0000FFB2-0000-1000-8000-00805F9B34FB"
+    notify: true
+    unit_of_measurement: "g"
+    device_class: weight
+    state_class: measurement
+    accuracy_decimals: 1
+    lambda: |-
+      if (x.size() < 15) return NAN;
+
+      const bool is_negative = ((x[2] >> 4) == 0x8) || ((x[2] >> 4) == 0xC);
+
+      const uint32_t raw =
+          ((uint32_t)(x[3] & 0x0F) << 24) |
+          ((uint32_t)x[4] << 16) |
+          ((uint32_t)x[5] << 8)  |
+          ((uint32_t)x[6]);
+
+      const int32_t signed_raw = is_negative ? -((int32_t)raw) : (int32_t)raw;
+      return ((float)signed_raw) / 1000.0f;
+
+    on_value:
+      then:
+        - lambda: |-
+            id(myscale_connected).publish_state(true);
+
+            const uint32_t now_ms = millis();
+            const float w = id(myscale_grams).state;
+
+            if (!isnan(w) && id(last_weight_valid) && id(last_weight_ms) != 0) {
+              const float dw = w - id(last_weight_g);
+              const float dt = (now_ms - id(last_weight_ms)) / 1000.0f;
+
+              if (dt >= id(rate_min_dt_s) && dt <= id(rate_max_dt_s)) {
+                if (dw >= id(rate_min_dg)) {
+                  const float inst = dw / dt;
+
+                  if (std::isfinite(inst) && fabsf(inst) <= id(rate_max_abs_gps)) {
+                    const float alpha = (id(rate_samples) < 3) ? 0.4f : 0.25f;
+                    id(rate_gps) = (id(rate_gps) * (1.0f - alpha)) + (inst * alpha);
+
+                    id(rate_samples) += 1;
+                    if (id(rate_samples) >= id(rate_min_samples) && id(rate_gps) > 0.1f) {
+                      id(rate_valid) = true;
+                    }
+                  }
+                }
+              }
+            }
+
+            if (!isnan(w)) {
+              id(last_weight_g) = w;
+              id(last_weight_ms) = now_ms;
+              id(last_weight_valid) = true;
+            }
+        - script.execute: connection_watchdog
+
+number:
+  - platform: template
+    name: "Dose target (g)"
+    mode: box
+    min_value: 10
+    max_value: 30
+    step: 0.1
+    restore_value: true
+    optimistic: true
+    initial_value: 18.0
+    set_action:
+      - lambda: 'id(target_g) = x;'
+
+  - platform: template
+    name: "Grind delay (ms)"
+    mode: box
+    min_value: 0
+    max_value: 2500
+    step: 10
+    restore_value: true
+    optimistic: true
+    initial_value: 500
+    set_action:
+      - lambda: 'id(grind_delay_ms) = (int)x;'
+
+  - platform: template
+    name: "Delay learning rate"
+    mode: box
+    min_value: 0.0
+    max_value: 1.0
+    step: 0.05
+    restore_value: true
+    optimistic: true
+    initial_value: 0.35
+    set_action:
+      - lambda: 'id(delay_lr) = x;'
+
+  - platform: template
+    name: "Rate fallback (g/s)"
+    mode: box
+    min_value: 0.1
+    max_value: 5.0
+    step: 0.1
+    restore_value: true
+    optimistic: true
+    initial_value: 0.8
+    set_action:
+      - lambda: 'id(rate_fallback_gps) = x;'
+
+  - platform: template
+    name: "Rate min samples"
+    mode: box
+    min_value: 1
+    max_value: 10
+    step: 1
+    restore_value: true
+    optimistic: true
+    initial_value: 4
+    set_action:
+      - lambda: 'id(rate_min_samples) = (int)x;'
+
+  - platform: template
+    name: "Settle after stop (ms)"
+    mode: box
+    min_value: 0
+    max_value: 3000
+    step: 50
+    restore_value: true
+    optimistic: true
+    initial_value: 800
+    set_action:
+      - lambda: 'id(settle_after_stop_ms) = (int)x;'
+
+  - platform: template
+    name: "Max run time (s)"
+    mode: box
+    min_value: 5
+    max_value: 60
+    step: 1
+    restore_value: true
+    optimistic: true
+    initial_value: 20
+    set_action:
+      - lambda: 'id(max_run_ms) = (int)(x * 1000.0f);'
+
+button:
+  - platform: template
+    name: "Dose now"
+    id: dose_now
+    icon: mdi:coffee
+    on_press:
+      - script.execute: do_dose
+
+  - platform: template
+    name: "STOP dosing"
+    id: stop_dose
+    icon: mdi:stop-circle
+    on_press:
+      - script.execute: do_stop
+
+  - platform: template
+    name: "MY_SCALE Tare"
+    icon: mdi:scale-balance
+    on_press:
+      - ble_client.ble_write:
+          id: myscale
+          service_uuid: "0000FFB0-0000-1000-8000-00805F9B34FB"
+          characteristic_uuid: "0000FFB1-0000-1000-8000-00805F9B34FB"
+          value: [0xAC, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xD2, 0xD2]
+
+  - platform: template
+    name: "STOP (hard off)"
+    icon: mdi:power
+    on_press:
+      - switch.turn_off: grinder_relay
+      - script.execute: do_stop
